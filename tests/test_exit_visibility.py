@@ -99,3 +99,40 @@ def test_db_error_keeps_snapshot(tmp_path) -> None:
     with patch("exchange.state.DB_PATH", tmp_path / "missing" / "x.db"):
         g = _bot(dict(FIRED), _past())._gates_for_heartbeat()
     assert g["would_fire"] == "long"
+
+
+def test_unrelated_fill_without_our_entry_keeps_fired(db) -> None:
+    # Sourcery #1 (PR #14): a fill after the evaluation that is not this
+    # signal's trade (no entry of ours yet) must not clear FIRED.
+    b = _bot(dict(FIRED), _past())
+    state.record_fill(side="close", qty=1.0, price=85.0, reason="time_stop",
+                      client_order_id_root="111")
+    assert b._gates_for_heartbeat()["would_fire"] == "long"
+
+
+def test_exit_of_another_trade_is_not_our_exit(db) -> None:
+    b = _bot(dict(FIRED), _past())
+    state.record_fill(side="long", qty=1.4, price=75.72, reason="entry",
+                      client_order_id_root="222")
+    state.record_fill(side="close", qty=1.0, price=70.0, reason="time_stop",
+                      client_order_id_root="111")
+    assert b._gates_for_heartbeat()["waiting_for"].startswith("in position: long")
+
+
+def test_exit_matched_by_root(db) -> None:
+    b = _bot(dict(FIRED), _past())
+    state.record_fill(side="long", qty=1.4, price=75.72, reason="entry",
+                      client_order_id_root="222")
+    state.record_fill(side="close", qty=1.4, price=71.71, reason="bracket_exit",
+                      client_order_id_root="222")
+    assert b._gates_for_heartbeat()["waiting_for"].startswith("long trade closed")
+
+
+def test_db_error_is_logged_once(tmp_path, caplog) -> None:
+    b = _bot(dict(FIRED), _past())
+    with patch("exchange.state.DB_PATH", tmp_path / "missing" / "x.db"), \
+            caplog.at_level(logging.WARNING, logger="snapback"):
+        b._gates_for_heartbeat()
+        b._gates_for_heartbeat()
+    hits = [r for r in caplog.records if "fills lookup failed" in r.getMessage()]
+    assert len(hits) == 1

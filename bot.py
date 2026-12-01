@@ -997,15 +997,35 @@ class Bot:
         eval_ts = getattr(self, "_gates_eval_ts", None)
         if g is None or not g.get("would_fire") or not eval_ts:
             return g
+        # Only fills of the trade THIS evaluation opened count: the first entry
+        # booked after the evaluation anchors the trade by its
+        # client_order_id_root, and the latest non-size fill must carry the
+        # same root (`IS ?` also matches an untagged NULL root). An unrelated
+        # fill with no entry of ours before it leaves FIRED as is.
+        # Short busy-timeout: this runs on the bot loop, so a locked DB must
+        # cost at most half a second, never SQLite's default 5 s.
         try:
-            with sqlite3.connect(state.DB_PATH) as c:
-                row = c.execute(
-                    "SELECT reason, price FROM fills WHERE ts >= ? "
-                    "AND reason NOT IN " + _SIZE_ROWS_SQL + " "
-                    "ORDER BY id DESC LIMIT 1",
+            with sqlite3.connect(state.DB_PATH, timeout=0.5) as c:
+                entry = c.execute(
+                    "SELECT client_order_id_root FROM fills WHERE ts >= ? "
+                    "AND reason = 'entry' ORDER BY id LIMIT 1",
                     (eval_ts,),
                 ).fetchone()
-        except Exception:
+                row = None if entry is None else c.execute(
+                    "SELECT reason, price FROM fills WHERE ts >= ? "
+                    "AND client_order_id_root IS ? "
+                    "AND reason NOT IN " + _SIZE_ROWS_SQL + " "
+                    "ORDER BY id DESC LIMIT 1",
+                    (eval_ts, entry[0]),
+                ).fetchone()
+            self._gates_lookup_failed = False
+        except Exception as e:
+            # Keep the snapshot as the fallback, but say so once per outage:
+            # a silent failure would show a stale FIRED as current.
+            if not getattr(self, "_gates_lookup_failed", False):
+                (getattr(self, "log", None) or logging.getLogger("snapback")).warning("heartbeat gates: fills lookup failed, "
+                                 "showing the unresolved snapshot (%s)", e)
+            self._gates_lookup_failed = True
             return g
         if row is None:
             return g
