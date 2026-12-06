@@ -100,7 +100,10 @@ def _signal_mask(df: pd.DataFrame) -> pd.Series:
     gain = close / close.shift(GAIN_WINDOW) - 1.0
 
     sar_up = df["sar"] < close                       # SAR below price = uptrend
-    flip = sar_up & ~sar_up.shift(1).fillna(False)   # flip bar
+    # fill_value keeps the shift bool: with .shift(1).fillna(False) pandas 3
+    # leaves it object dtype, `~` then yields -1/-2 (truthy) and every bar
+    # with SAR below price counted as a fresh flip.
+    flip = sar_up & ~sar_up.shift(1, fill_value=False)   # flip bar
     flip_recent = flip.rolling(CONFIRM_WINDOW).max().astype(bool)
 
     cross = (df["mhist"] > 0) & (df["mhist"].shift(1) <= 0)
